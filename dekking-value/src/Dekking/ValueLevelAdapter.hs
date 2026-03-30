@@ -33,28 +33,31 @@ coverageHandle = unsafePerformIO $ do
 --
 -- by
 --
--- adaptValue "some string that identifies e" e :: t
+-- _dekking_<line>_<colStart>_<colEnd> e :: t
+--
+-- where _dekking_<line>_<colStart>_<colEnd> is a top-level NOINLINE CAF:
+--
+-- {-# NOINLINE _dekking_<line>_<colStart>_<colEnd> #-}
+-- _dekking_<line>_<colStart>_<colEnd> :: forall a. a -> a
+-- _dekking_<line>_<colStart>_<colEnd> = adaptValue "some string that identifies e"
+--
+-- Because the partial application is a top-level CAF, the unsafeDupablePerformIO
+-- inside adaptValue fires exactly once per source location (even at -O0), and is
+-- then updated to 'id' by GHC's thunk update mechanism.
 --
 -- This involves adding an import of this module to every source-transformed
 -- module.
---
--- Sadly, in the presence of RankNTypes, this transformation is not "it
--- type-checks"-preserving.
--- See also [ref:-XImpredicativeTypes] and
--- https://gitlab.haskell.org/ghc/ghc/-/issues/22543
--- Because that means that this source-transformation can fail to produce code
--- that type-checks, we must be able to turn off covering a particular piece
--- of code.
--- See [ref:DisablingCoverage] for how we do this.
 
 -- | The value-level adapter function
+--
+-- Records that an expression at the given source location was evaluated.
+-- We use unsafeDupablePerformIO to avoid the deadlocks that
+-- unsafePerformIO's blackholing causes in concurrent code.
+-- Duplicate entries are deduplicated at report time via a Set.
 --
 -- See [ref:ThePlanTM]
 {-# NOINLINE adaptValue #-}
 adaptValue :: String -> (forall a. a -> a)
-adaptValue logStr = unsafePerformIO $ do
+adaptValue logStr = unsafeDupablePerformIO $ do
   hPutStrLn coverageHandle logStr
   pure id
-
--- TODO try out 'unsafeDupablePerformIO' and consider whether I
--- need 'unsafeInterleaveIO'
