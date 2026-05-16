@@ -342,6 +342,51 @@ adaptValBinds env = \case
       pure (rf, bs')
     pure (XValBindsLR (NValBinds groups' sigs))
 
+-- | Wrap a leaf-like expression with our per-location CAF and record a
+-- coverable.
+--
+-- Only wraps when:
+--
+-- * we have a real source location ('mLoc' is 'Just'), and
+--
+-- * the expression's type has kind 'Type' (lifted) and a fixed runtime
+--   representation throughout.
+--
+-- The runtime-rep check recurses into nested 'forall' and function-result
+-- positions, catching polymorphic types like @forall (r :: RuntimeRep) (a ::
+-- TYPE r). Int -> a@ whose outer kind is 'Type' but whose contents are
+-- rep-polymorphic. Without this guard, later GHC pipeline stages (e.g.
+-- 'typePrimRep' during code generation) panic on the synthesised CAF's type
+-- @τ -> τ@. 'adaptValue :: String -> forall (a :: Type). a -> a' is also
+-- quantified only over lifted types.
+wrapAsLeaf ::
+  AdaptEnv ->
+  Maybe Location ->
+  LHsExpr GhcTc ->
+  Maybe String ->
+  StateAdapt (LHsExpr GhcTc)
+wrapAsLeaf env mLoc le mIdent = case mLoc of
+  Nothing -> pure le
+  Just loc -> do
+    let ty = hsExprType (unLoc le)
+    if isLiftedTypeKind (typeKind ty) && typeHasFixedRuntimeRep ty
+      then do
+        addCoverable
+          Coverable
+            { coverableValue =
+                Expression
+                  { expressionIdentifier = mIdent,
+                    expressionTopLevelBinding = adaptEnvTopLevelBinding env
+                  },
+              coverableLocation = loc
+            }
+        cafId <- liftTc $ mkCafId (adaptEnvModule env) loc ty
+        let locStr = mkLocString (adaptEnvModule env) loc
+            bind = mkCafBind (adaptEnvAdaptValueId env) cafId ty locStr
+        addCaf cafId bind
+        pure (applyCaf cafId le)
+      else pure le
+
 -- | Traverse and rewrite an expression.
 --
 -- For "leaf-like" forms ('HsVar', 'HsLit', etc.) we record a coverable and
@@ -355,11 +400,11 @@ adaptLExpr env le = adaptExpr env (spanLocation (getLocA le)) le
 adaptExpr :: AdaptEnv -> Maybe Location -> LHsExpr GhcTc -> StateAdapt (LHsExpr GhcTc)
 adaptExpr env mLoc le@(L l e) =
   case e of
-    HsVar _ (L _ idd) -> wrapLeaf (Just (occNameString (occName idd)))
+    HsVar _ (L _ idd) -> wrapAsLeaf env mLoc le (Just (occNameString (occName idd)))
     HsUnboundVar {} -> pure le
     HsRecSel {} -> pure le
-    HsOverLit {} -> wrapLeaf Nothing
-    HsLit {} -> wrapLeaf Nothing
+    HsOverLit {} -> wrapAsLeaf env mLoc le Nothing
+    HsLit {} -> wrapAsLeaf env mLoc le Nothing
     HsLam x v mg -> rebuild $ HsLam x v <$> adaptMatchGroup env mg
     HsApp x left right -> rebuild $ HsApp x <$> adaptLExpr env left <*> adaptLExpr env right
     HsAppType x body wc -> rebuild $ (\b -> HsAppType x b wc) <$> adaptLExpr env body
@@ -406,43 +451,6 @@ adaptExpr env mLoc le@(L l e) =
     rebuild :: StateAdapt (HsExpr GhcTc) -> StateAdapt (LHsExpr GhcTc)
     rebuild me = L l <$> me
 
-    -- Record a coverable at the current location (if any) and wrap the leaf
-    -- expression with our per-location CAF.
-    wrapLeaf :: Maybe String -> StateAdapt (LHsExpr GhcTc)
-    wrapLeaf mIdent = case mLoc of
-      Nothing -> pure le
-      Just loc -> do
-        let ty = hsExprType (unLoc le)
-        -- Only wrap expressions whose type has kind 'Type' (lifted) AND has a
-        -- fixed runtime representation throughout. The runtime-rep check
-        -- recurses into nested 'forall' and function-result positions, so it
-        -- catches polymorphic types like 'forall (r :: RuntimeRep) (a :: TYPE
-        -- r). Int -> a' whose outer kind is 'Type' but whose contents are
-        -- rep-polymorphic. Without this guard, later GHC pipeline stages
-        -- (e.g. typePrimRep during code generation) panic on the synthesised
-        -- CAF's type 'τ -> τ'.
-        --
-        -- 'adaptValue :: String -> forall (a :: Type). a -> a' is quantified
-        -- only over lifted types, so wrapping a non-lifted expression also
-        -- produces an ill-kinded AST.
-        if isLiftedTypeKind (typeKind ty) && typeHasFixedRuntimeRep ty
-          then do
-            addCoverable
-              Coverable
-                { coverableValue =
-                    Expression
-                      { expressionIdentifier = mIdent,
-                        expressionTopLevelBinding = adaptEnvTopLevelBinding env
-                      },
-                  coverableLocation = loc
-                }
-            cafId <- liftTc $ mkCafId (adaptEnvModule env) loc ty
-            let locStr = mkLocString (adaptEnvModule env) loc
-                bind = mkCafBind (adaptEnvAdaptValueId env) cafId ty locStr
-            addCaf cafId bind
-            pure (applyCaf cafId le)
-          else pure le
-
 adaptXExprGhcTc ::
   AdaptEnv ->
   Maybe Location ->
@@ -450,9 +458,16 @@ adaptXExprGhcTc ::
   XXExprGhcTc ->
   StateAdapt (LHsExpr GhcTc)
 adaptXExprGhcTc env mLoc l = \case
-  WrapExpr (HsWrap w inner) -> do
-    inner' <- adaptExpr env mLoc (L l inner)
-    pure (L l (XExpr (WrapExpr (HsWrap w (unLoc inner')))))
+  -- A 'WrapExpr' attaches coercions, dictionary applications, or type
+  -- applications to an inner expression. The inner expression's
+  -- 'hsExprType' is the /pre-wrap/ type — e.g., 'forall a. a -> a' for the
+  -- inner 'HsVar id' — but the elaborated, instantiated type is what we need
+  -- to feed to our CAF.
+  --
+  -- Recursing into 'inner' would compute the CAF type from the inner's
+  -- polymorphic type, mismatching the outer wrap. So we treat the whole
+  -- 'WrapExpr' as a leaf-like wrap site itself.
+  w@(WrapExpr {}) -> wrapAsLeaf env mLoc (L l (XExpr w)) Nothing
   ExpandedThingTc orig expanded -> do
     expanded' <- adaptExpr env mLoc (L l expanded)
     pure (L l (XExpr (ExpandedThingTc orig (unLoc expanded'))))
