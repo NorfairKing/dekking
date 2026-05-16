@@ -50,6 +50,8 @@ in
     # Doing this from inside the plugin doesn't seem to work anymore as of GHC
     # 9.4 so we do it here instead.
     # [ref:TurningOffWarnings]
+    "--ghc-option=-w"
+    "--ghc-option=-Wwarn"
     # Here we pass the command-line options to the 'Dekking' plugin
     "--ghc-options=\"${stringOpts}\""
     # The -package option is required because the result of the plugin's
@@ -57,7 +59,6 @@ in
     # Dekking.ValueLevelAdapter that would not resolve otherwise, without the
     # build-depends in the to-cover haskell package's cabal file.
     "--ghc-option=-package=dekking-value"
-    "--ghc-option=-ddump-if-trace"
   ];
   buildDepends = (old.buildDepends or [ ]) ++ [
     haskellPackages.dekking-plugin
