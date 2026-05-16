@@ -36,9 +36,8 @@ import GHC.Iface.Load (loadSrcInterface)
 import GHC.Plugins as GHC hiding (typeKind, (<>))
 import GHC.Tc.Types (TcGblEnv (..), TcM)
 import GHC.Tc.Types.Evidence (HsWrapper (..))
-import GHC.Tc.Utils.Env (setGlobalTypeEnv, tcLookupId)
+import GHC.Tc.Utils.Env (tcLookupId)
 import GHC.Types.SourceText (SourceText (..))
-import GHC.Types.TypeEnv (extendTypeEnvList)
 
 -- | Output of the adapter pass, in addition to the rewritten 'TcGblEnv'.
 newtype AdaptOutput = AdaptOutput
