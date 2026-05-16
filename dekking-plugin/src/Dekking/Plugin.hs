@@ -1,18 +1,16 @@
 module Dekking.Plugin (plugin) where
 
 import Control.Monad
-import Control.Monad.Reader
-import Control.Monad.Writer.Strict
+import Control.Monad.IO.Class (liftIO)
 import Data.List (isPrefixOf, stripPrefix)
 import Data.Maybe (mapMaybe)
 import Dekking.Coverable
-import Dekking.SourceAdapter
+import Dekking.TypeCheckedAdapter
 import GHC
 import qualified GHC.Data.EnumSet as EnumSet
 import GHC.Driver.Env
 import GHC.Driver.Plugins
-import GHC.Driver.Session (xopt_set)
-import GHC.LanguageExtensions
+import GHC.Tc.Types (TcGblEnv (..), TcM)
 import Path
 import Path.IO
 
@@ -20,49 +18,23 @@ plugin :: Plugin
 plugin =
   defaultPlugin
     { driverPlugin = \_ -> pure . hscUpdateFlags fixDynFlags,
-      parsedResultAction = adaptParseResult
+      typeCheckResultAction = adaptTypeCheckResult
     }
 
 fixDynFlags :: DynFlags -> DynFlags
 fixDynFlags =
   -- [tag:-XImpredicativeTypes]
   --
-  -- In order to perform the source-to-source transformation, we have to set
-  -- 'ImpredicativeTypes'.
+  -- Note: an older version of this plugin operated on the parsed AST and
+  -- needed to turn 'ImpredicativeTypes' on so the source-to-source rewrite
+  -- (e :: t  ⟶  id e :: t) would type-check for poly-typed expressions.
+  -- See e2e-test/syntax/src/Lens.hs and the README for the explanation.
   --
-  -- For the purposes of this explanation, our source-transformation might
-  -- as well be `a` -> `id a`.
-  -- One would think (or at least I certainly did), that this would turn
-  -- any piece of code that type-checks into something that also
-  -- type-checks.
-  -- However, without 'ImpredicativeTypes', it doesn't.
-  --
-  -- Indeed, without 'ImpredicativeTypes', this type-checks:
-  --
-  -- ```
-  -- exampleStringL :: Lens' Example String
-  -- exampleStringL = lens exampleString (\e s -> e {exampleString = s})
-  -- ```
-  --
-  -- But this doesn't:
-  --
-  -- ```
-  -- exampleStringL :: Lens' Example String
-  -- exampleStringL = (id lens) exampleString (\e s -> e {exampleString = s})
-  -- ```
-  --
-  -- For a simpler example, consider the following piece of code:
-  -- (Thank you @lnnf107 on twitter!)
-  --
-  -- ```
-  -- f :: Int -> (forall a. a -> a)
-  -- ```
-  --
-  -- Our transformation would turn `f` into `id f`, but then GHC would try
-  -- to instantiate the type-parameter of `id` with the polytype `Int ->
-  -- (forall a. a -> a)`, which is only possible with ImpredicativeTypes.
-  let setImpredicativeTypes fs = xopt_set fs ImpredicativeTypes
-      -- Turn off safe haskell, because we don't care about it for a coverage report.
+  -- The typeCheckResultAction-based plugin no longer needs this: the rewrite
+  -- is applied after type-checking, so we hand GHC fully-elaborated AST with
+  -- explicit type applications, and impredicativity isn't checked again.
+  -- We keep the tag here so existing references still resolve.
+  let -- Turn off safe haskell, because we don't care about it for a coverage report.
       turnOffSafeHaskell fs = fs {safeHaskell = Sf_Ignore}
       -- Turn off inferring safe haskell, because we don't care about it for a coverage report.
       turnOffSafeInfer fs = fs {safeInfer = False}
@@ -78,28 +50,19 @@ fixDynFlags =
    in turnOffWarnings
         . turnOffSafeInfer
         . turnOffSafeHaskell
-        . setImpredicativeTypes
 
-adaptParseResult :: [CommandLineOption] -> ModSummary -> ParsedResult -> Hsc ParsedResult
-adaptParseResult es ms pr = do
-  let pm = parsedResultModule pr
+adaptTypeCheckResult :: [CommandLineOption] -> ModSummary -> TcGblEnv -> TcM TcGblEnv
+adaptTypeCheckResult es ms tcg = do
   let m = ms_mod ms
-  let mn = moduleName m
-  let exceptionModules = mapMaybe (stripPrefix "--exception=") es
+      mn = moduleName m
+      exceptionModules = mapMaybe (stripPrefix "--exception=") es
   if "Paths_" `isPrefixOf` moduleNameString mn || moduleNameString mn `elem` exceptionModules
-    then pure pr
+    then pure tcg
     else do
-      -- Transform the source
-      (lm', output) <-
-        runReaderT
-          (runWriterT (adaptLocatedHsModule (hpm_module pm)))
-          AdaptEnv
-            { adaptEnvModule = m,
-              adaptEnvTopLevelBinding = Nothing
-            }
+      -- Pass A: collect coverables only; do not modify tcg_binds.
+      (tcg', output) <- liftIO $ adaptTcGblEnv m [] tcg
       let coverables = ModuleCoverables {moduleCoverablesExpressions = adaptOutputCoverables output}
       forM_ (ml_hs_file (ms_location ms)) $ \sourceFile ->
-        -- Output the coverables
         liftIO $ do
           p <- resolveFile' sourceFile
           sourceCode <- readFile sourceFile
@@ -118,4 +81,4 @@ adaptParseResult es ms pr = do
                 moduleCoverablesFileSource = sourceCode,
                 moduleCoverablesFileCoverables = coverables
               }
-      pure pr {parsedResultModule = pm {hpm_module = lm'}}
+      pure tcg'

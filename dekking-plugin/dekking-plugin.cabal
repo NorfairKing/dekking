@@ -21,6 +21,7 @@ library
       Dekking.Coverable
       Dekking.Plugin
       Dekking.SourceAdapter
+      Dekking.TypeCheckedAdapter
   other-modules:
       Paths_dekking_plugin
   hs-source-dirs:
@@ -34,7 +35,6 @@ library
     , bytestring
     , containers
     , ghc
-    , ghc-boot
     , mtl
     , path
     , path-io
