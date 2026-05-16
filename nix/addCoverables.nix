@@ -59,6 +59,9 @@ in
     # Dekking.ValueLevelAdapter that would not resolve otherwise, without the
     # build-depends in the to-cover haskell package's cabal file.
     "--ghc-option=-package=dekking-value"
+    # Diagnostic: turn off optimization to test whether the "Entered absent arg"
+    # crash is W/W related.
+    "--ghc-option=-O0"
   ];
   buildDepends = (old.buildDepends or [ ]) ++ [
     haskellPackages.dekking-plugin
