@@ -67,24 +67,16 @@ data AdaptEnv = AdaptEnv
     adaptEnvAdaptValueId :: !Id
   }
 
--- | Mutable accumulator: collected coverables, and the list of new top-level
--- CAFs to splice into 'tcg_binds'.
+-- | Mutable accumulator: collected coverables, the list of new top-level
+-- CAFs to splice into 'tcg_binds', and a per-module counter to disambiguate
+-- multiple wrap sites that share a source location (e.g. expressions inside
+-- a Template Haskell splice all carry the splice's location).
 data AdaptAccum = AdaptAccum
   { adaptAccumOutput :: !AdaptOutput,
     adaptAccumNewIds :: ![Id],
-    adaptAccumNewBinds :: ![LHsBindLR GhcTc GhcTc]
+    adaptAccumNewBinds :: ![LHsBindLR GhcTc GhcTc],
+    adaptAccumCounter :: !Int
   }
-
-instance Semigroup AdaptAccum where
-  a <> b =
-    AdaptAccum
-      { adaptAccumOutput = adaptAccumOutput a <> adaptAccumOutput b,
-        adaptAccumNewIds = adaptAccumNewIds a <> adaptAccumNewIds b,
-        adaptAccumNewBinds = adaptAccumNewBinds a <> adaptAccumNewBinds b
-      }
-
-instance Monoid AdaptAccum where
-  mempty = AdaptAccum mempty [] []
 
 -- | Run the post-typecheck adaptation: collect coverables, rewrite every
 -- leaf expression to be wrapped by a per-location CAF, and synthesise the
@@ -105,7 +97,7 @@ adaptTcGblEnv moduule annotations tcg
                 adaptEnvTopLevelBinding = Nothing,
                 adaptEnvAdaptValueId = adaptValueId
               }
-      (newBinds, accum) <- runStateT' mempty $ adaptLBinds env annotations (tcg_binds tcg)
+      (newBinds, accum) <- runStateT' initialAccum $ adaptLBinds env annotations (tcg_binds tcg)
       let extraBinds = listToBag (adaptAccumNewBinds accum)
           extraIds = adaptAccumNewIds accum
           tcg' = tcg {tcg_binds = newBinds `unionBags` extraBinds}
@@ -114,6 +106,13 @@ adaptTcGblEnv moduule annotations tcg
       tcg'' <- setGlobalTypeEnv tcg' newTypeEnv
       pure (tcg'', adaptAccumOutput accum)
   where
+    initialAccum =
+      AdaptAccum
+        { adaptAccumOutput = mempty,
+          adaptAccumNewIds = [],
+          adaptAccumNewBinds = [],
+          adaptAccumCounter = 0
+        }
     runStateT' :: AdaptAccum -> StateAdapt a -> TcM (a, AdaptAccum)
     runStateT' s m = runStateAdapt m s
 
@@ -158,6 +157,14 @@ addCaf i b = StateAdapt $ \s ->
         }
     )
 
+-- | Bump and return the per-module wrap-site counter, used to disambiguate
+-- the occ names of CAFs generated for distinct expressions that share a
+-- single source location (e.g. inside a Template Haskell splice).
+nextCounter :: StateAdapt Int
+nextCounter = StateAdapt $ \s ->
+  let n = adaptAccumCounter s
+   in pure (n, s {adaptAccumCounter = n + 1})
+
 -- | Look up 'Dekking.ValueLevelAdapter.adaptValue' as a fully-resolved 'Id',
 -- using the finder to discover the actual installed unit-id (which carries a
 -- hash, so we cannot guess it).
@@ -199,9 +206,14 @@ cafOpaquePragma =
 
 -- | Construct a fresh top-level 'Id' for the CAF at a given location, with
 -- type @τ -> τ@ where @τ@ is the type of the expression we are wrapping.
-mkCafId :: GHC.Module -> Location -> Type -> TcM Id
-mkCafId moduule loc ty = do
-  let occ = mkVarOcc (cafOccString moduule loc)
+--
+-- The 'Int' is a per-module wrap-site counter that disambiguates the occ
+-- name when the same source location hosts multiple wrap sites (e.g.
+-- expressions inside a Template Haskell splice all share the splice's
+-- 'SrcSpan').
+mkCafId :: GHC.Module -> Location -> Int -> Type -> TcM Id
+mkCafId moduule loc n ty = do
+  let occ = mkVarOcc (cafOccString moduule loc n)
       info = vanillaIdInfo `setInlinePragInfo` cafOpaquePragma
   name <- newGlobalBinder moduule occ noSrcSpan
   -- Use 'LocalId Exported' (mkExportedLocalId) rather than 'GlobalId'
@@ -211,10 +223,11 @@ mkCafId moduule loc ty = do
   -- preserved as a root.
   pure $ mkExportedLocalVar VanillaId name (cafTypeFor ty) info
 
--- | Stable, source-location-derived occ name for a CAF. We include the module
--- name to avoid collisions when one adapted module imports another.
-cafOccString :: GHC.Module -> Location -> String
-cafOccString moduule Location {..} =
+-- | Source-location- and counter-derived occ name for a CAF. We include the
+-- module name to avoid collisions when one adapted module imports another,
+-- and the counter to disambiguate multiple wrap sites sharing a 'SrcSpan'.
+cafOccString :: GHC.Module -> Location -> Int -> String
+cafOccString moduule Location {..} n =
   "_dekking_"
     ++ map sanitize (moduleNameString (moduleName moduule))
     ++ "_"
@@ -223,6 +236,8 @@ cafOccString moduule Location {..} =
     ++ show locationColumnStart
     ++ "_"
     ++ show locationColumnEnd
+    ++ "_"
+    ++ show n
   where
     sanitize '.' = '_'
     sanitize c = c
@@ -380,7 +395,8 @@ wrapAsLeaf env mLoc le mIdent = case mLoc of
                   },
               coverableLocation = loc
             }
-        cafId <- liftTc $ mkCafId (adaptEnvModule env) loc ty
+        n <- nextCounter
+        cafId <- liftTc $ mkCafId (adaptEnvModule env) loc n ty
         let locStr = mkLocString (adaptEnvModule env) loc
             bind = mkCafBind (adaptEnvAdaptValueId env) cafId ty locStr
         addCaf cafId bind
