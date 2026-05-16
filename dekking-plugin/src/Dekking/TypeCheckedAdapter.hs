@@ -152,11 +152,7 @@ traverseValBinds = \case
     forM_ binds $ \(_, bs) -> mapBagM_ (traverseLBind []) bs
 
 traverseLExpr :: LHsExpr GhcTc -> AdaptM ()
-traverseLExpr le = do
-  let sp = getLocA le
-  case spanLocation sp of
-    Nothing -> pure ()
-    Just loc -> traverseExpr loc (unLocA le)
+traverseLExpr le = traverseExpr (spanLocation (getLocA le)) (unLocA le)
   where
     unLocA :: GenLocated l e -> e
     unLocA (L _ e) = e
@@ -164,10 +160,16 @@ traverseLExpr le = do
 -- | The main traversal. For each "leaf-like" expression form we record a
 -- coverable location. For compound forms we recurse into sub-expressions. We
 -- never wrap anything in this pass (Pass A).
-traverseExpr :: Location -> HsExpr GhcTc -> AdaptM ()
-traverseExpr loc e = do
+-- | Traverse an expression with its optional source location.
+--
+-- The location is 'Nothing' for compiler-generated nodes (e.g. the synthetic
+-- '(>>)' application inserted by the do-block desugaring). We still recurse
+-- into such nodes to find user-written sub-expressions; we just do not
+-- record a coverable at the synthetic location.
+traverseExpr :: Maybe Location -> HsExpr GhcTc -> AdaptM ()
+traverseExpr mLoc e = do
   topLevel <- asks adaptEnvTopLevelBinding
-  let recordCoverable mName =
+  let recordCoverable mName = forM_ mLoc $ \loc ->
         addExpression
           Coverable
             { coverableValue =
@@ -177,7 +179,6 @@ traverseExpr loc e = do
                   },
               coverableLocation = loc
             }
-  liftIO $ putStrLn $ "DEKKING-DEBUG: " ++ showCon e ++ " @ " ++ show (locationLine loc) ++ ":" ++ show (locationColumnStart loc) ++ "-" ++ show (locationColumnEnd loc)
   case e of
     HsVar _ (L _ idd) -> recordCoverable (Just (occNameString (occName idd)))
     HsUnboundVar {} -> pure ()
@@ -220,15 +221,15 @@ traverseExpr loc e = do
     HsEmbTy x _ -> dataConCantHappen x
     ExprWithTySig _ body _ -> traverseLExpr body
     -- GhcTc-specific extension forms
-    XExpr xtc -> traverseXExprGhcTc loc xtc
+    XExpr xtc -> traverseXExprGhcTc mLoc xtc
   where
     unLocA :: GenLocated l e -> e
     unLocA (L _ e') = e'
 
-traverseXExprGhcTc :: Location -> XXExprGhcTc -> AdaptM ()
-traverseXExprGhcTc _loc = \case
-  WrapExpr (HsWrap _ inner) -> traverseExpr _loc inner
-  ExpandedThingTc _ expanded -> traverseExpr _loc expanded
+traverseXExprGhcTc :: Maybe Location -> XXExprGhcTc -> AdaptM ()
+traverseXExprGhcTc mLoc = \case
+  WrapExpr (HsWrap _ inner) -> traverseExpr mLoc inner
+  ExpandedThingTc _ expanded -> traverseExpr mLoc expanded
   ConLikeTc {} -> pure ()
   HsTick _ body -> traverseLExpr body
   HsBinTick _ _ body -> traverseLExpr body
@@ -267,45 +268,8 @@ traverseExprLStmt = \case
   RecStmt {} -> pure ()
   ApplicativeStmt {} -> pure ()
 
-showCon :: HsExpr GhcTc -> String
-showCon = \case
-  HsVar {} -> "HsVar"
-  HsUnboundVar {} -> "HsUnboundVar"
-  HsRecSel {} -> "HsRecSel"
-  HsOverLit {} -> "HsOverLit"
-  HsLit {} -> "HsLit"
-  HsLam {} -> "HsLam"
-  HsApp {} -> "HsApp"
-  HsAppType {} -> "HsAppType"
-  NegApp {} -> "NegApp"
-  HsPar {} -> "HsPar"
-  ExplicitTuple {} -> "ExplicitTuple"
-  ExplicitSum {} -> "ExplicitSum"
-  HsCase {} -> "HsCase"
-  HsIf {} -> "HsIf"
-  HsMultiIf {} -> "HsMultiIf"
-  HsLet {} -> "HsLet"
-  HsDo {} -> "HsDo"
-  ExplicitList {} -> "ExplicitList"
-  RecordCon {} -> "RecordCon"
-  ArithSeq {} -> "ArithSeq"
-  HsTypedBracket {} -> "HsTypedBracket"
-  HsUntypedBracket {} -> "HsUntypedBracket"
-  HsTypedSplice {} -> "HsTypedSplice"
-  HsProc {} -> "HsProc"
-  HsStatic {} -> "HsStatic"
-  HsPragE {} -> "HsPragE"
-  ExprWithTySig {} -> "ExprWithTySig"
-  XExpr xtc -> case xtc of
-    WrapExpr {} -> "XExpr/WrapExpr"
-    ExpandedThingTc {} -> "XExpr/ExpandedThingTc"
-    ConLikeTc {} -> "XExpr/ConLikeTc"
-    HsTick {} -> "XExpr/HsTick"
-    HsBinTick {} -> "XExpr/HsBinTick"
-  _ -> "Other"
-
 spanLocation :: SrcSpan -> Maybe Location
-spanLocation sp = case sp of
+spanLocation = \case
   RealSrcSpan s _ ->
     Just
       Location
