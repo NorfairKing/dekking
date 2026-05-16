@@ -36,8 +36,10 @@ import GHC.Iface.Load (loadSrcInterface)
 import GHC.Plugins as GHC hiding ((<>))
 import GHC.Tc.Types (TcGblEnv (..), TcM)
 import GHC.Tc.Types.Evidence (HsWrapper (..))
-import GHC.Tc.Utils.Env (tcExtendGlobalEnv, tcLookupId)
+import GHC.Tc.Utils.Env (setGlobalTypeEnv, tcLookupId)
+import GHC.Types.Avail (AvailInfo (..))
 import GHC.Types.SourceText (SourceText (..))
+import GHC.Types.TypeEnv (extendTypeEnvList)
 
 -- | Output of the adapter pass, in addition to the rewritten 'TcGblEnv'.
 newtype AdaptOutput = AdaptOutput
@@ -106,10 +108,23 @@ adaptTcGblEnv moduule annotations tcg
               }
       (newBinds, accum) <- runStateT' mempty $ adaptLBinds env annotations (tcg_binds tcg)
       let extraBinds = listToBag (adaptAccumNewBinds accum)
-          tcg' = tcg {tcg_binds = newBinds `unionBags` extraBinds}
-      -- Register the new top-level CAF Ids in the global type environment so
-      -- downstream desugaring/codegen can find them.
-      tcg'' <- tcExtendGlobalEnv (map AnId (adaptAccumNewIds accum)) (pure tcg')
+          extraIds = adaptAccumNewIds accum
+          -- Mark the CAFs as exported so the demand analyser treats them as
+          -- roots and does not eliminate them via "Drop absent bindings".
+          -- The CAF type 'forall a. a -> a' looks parametrically like 'id',
+          -- and DmdAnal would otherwise conclude that the binding's value is
+          -- never demanded and replace its RHS with 'absentError', killing
+          -- the side-effecting 'adaptValue' call.
+          -- See 'keep_alive_roots' / 'is_root' in GHC.Core.Opt.DmdAnal.
+          extraExports = [Avail (idName i) | i <- extraIds]
+          tcg' =
+            tcg
+              { tcg_binds = newBinds `unionBags` extraBinds,
+                tcg_exports = extraExports ++ tcg_exports tcg
+              }
+          newTypeEnv =
+            extendTypeEnvList (tcg_type_env tcg') (map AnId extraIds)
+      tcg'' <- setGlobalTypeEnv tcg' newTypeEnv
       pure (tcg'', adaptAccumOutput accum)
   where
     runStateT' :: AdaptAccum -> StateAdapt a -> TcM (a, AdaptAccum)
@@ -192,9 +207,7 @@ mkCafId moduule loc = do
   let occ = mkVarOcc (cafOccString moduule loc)
       info = vanillaIdInfo `setInlinePragInfo` cafOpaquePragma
   name <- newGlobalBinder moduule occ noSrcSpan
-  let i = mkVanillaGlobalWithInfo name cafType info
-  liftIO $ putStrLn $ "DEKKING-DEBUG: mkCafId " ++ occNameString occ ++ " inl=" ++ show (inl_inline (idInlinePragma i))
-  pure i
+  pure $ mkVanillaGlobalWithInfo name cafType info
 
 -- | Stable, source-location-derived occ name for a CAF. We include the module
 -- name to avoid collisions when one adapted module imports another.
