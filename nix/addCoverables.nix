@@ -59,8 +59,8 @@ in
     # Dekking.ValueLevelAdapter that would not resolve otherwise, without the
     # build-depends in the to-cover haskell package's cabal file.
     "--ghc-option=-package=dekking-value"
-    "--ghc-option=-ddump-simpl"
-    "--ghc-option=-ddump-to-file"
+    "--ghc-option=-ddump-stg-final"
+    "--ghc-option=-dsuppress-all"
   ];
   buildDepends = (old.buildDepends or [ ]) ++ [
     haskellPackages.dekking-plugin
