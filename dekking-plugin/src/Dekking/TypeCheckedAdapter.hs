@@ -32,7 +32,7 @@ import GHC.Builtin.Types.Prim (alphaTy, alphaTyVar)
 import GHC.Data.Bag
 import GHC.Hs.Syn.Type (hsExprType)
 import GHC.Iface.Env (lookupOrig, newGlobalBinder)
-import GHC.Iface.Load (loadInterfaceForModule)
+import GHC.Iface.Load (loadSrcInterface)
 import GHC.Plugins as GHC hiding ((<>))
 import GHC.Tc.Types (TcGblEnv (..), TcM)
 import GHC.Tc.Types.Evidence (HsWrapper (..))
@@ -157,14 +157,13 @@ addCaf i b = StateAdapt $ \s ->
     )
 
 -- | Look up 'Dekking.ValueLevelAdapter.adaptValue' as a fully-resolved 'Id',
--- loading the interface if needed.
+-- using the finder to discover the actual installed unit-id (which carries a
+-- hash, so we cannot guess it).
 lookupAdaptValue :: TcM Id
 lookupAdaptValue = do
   let modName = mkModuleName "Dekking.ValueLevelAdapter"
-      pkg = stringToUnit "dekking-value"
-      mod_ = mkModule pkg modName
-  _ <- loadInterfaceForModule (text "dekking plugin loading adaptValue") mod_
-  name <- lookupOrig mod_ (mkVarOcc "adaptValue")
+  iface <- loadSrcInterface (text "dekking plugin loading adaptValue") modName NotBoot NoPkgQual
+  name <- lookupOrig (mi_module iface) (mkVarOcc "adaptValue")
   tcLookupId name
 
 -- | Build the type @forall a. a -> a@ used for our per-location CAFs.
