@@ -31,7 +31,7 @@ import GHC hiding (moduleName, typeKind)
 import GHC.Core.Type (typeKind)
 import GHC.Data.Bag
 import GHC.Hs.Syn.Type (hsExprType)
-import GHC.Iface.Env (lookupOrig, newGlobalBinder)
+import GHC.Iface.Env (lookupOrig)
 import GHC.Iface.Load (loadSrcInterface)
 import GHC.Plugins as GHC hiding (typeKind, (<>))
 import GHC.Tc.Types (TcGblEnv (..), TcM)
@@ -215,12 +215,14 @@ mkCafId :: GHC.Module -> Location -> Int -> Type -> TcM Id
 mkCafId moduule loc n ty = do
   let occ = mkVarOcc (cafOccString moduule loc n)
       info = vanillaIdInfo `setInlinePragInfo` cafOpaquePragma
-  name <- newGlobalBinder moduule occ noSrcSpan
-  -- Use 'LocalId Exported' (mkExportedLocalId) rather than 'GlobalId'
-  -- (mkVanillaGlobal) so the demand analyser tracks the CAF as a local
-  -- top-level binding rather than treating it like an imported function.
-  -- The 'Exported' flag ensures 'isExportedId' is True so the binding is
-  -- preserved as a root.
+  uniq <- getUniqueM
+  -- Use an /internal/ name (mkInternalName) rather than an external one
+  -- (newGlobalBinder): per Note [Exported LocalIds] in GHC.Types.Id, an
+  -- 'mkExportedLocalVar' is for compiler-internal Ids that the user never
+  -- sees. The 'Exported' flag prevents dead-code elimination and keeps the
+  -- demand analyser treating the binding as a root; the /internal/ name
+  -- keeps the iface generator from trying to expose the CAF across modules.
+  let name = mkInternalName uniq occ noSrcSpan
   pure $ mkExportedLocalVar VanillaId name (cafTypeFor ty) info
 
 -- | Source-location- and counter-derived occ name for a CAF. We include the
