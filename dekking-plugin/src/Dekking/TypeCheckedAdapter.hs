@@ -99,12 +99,8 @@ adaptTcGblEnv moduule annotations tcg
               }
       (newBinds, accum) <- runStateT' initialAccum $ adaptLBinds env annotations (tcg_binds tcg)
       let extraBinds = listToBag (adaptAccumNewBinds accum)
-          extraIds = adaptAccumNewIds accum
           tcg' = tcg {tcg_binds = newBinds `unionBags` extraBinds}
-          newTypeEnv =
-            extendTypeEnvList (tcg_type_env tcg') (map AnId extraIds)
-      tcg'' <- setGlobalTypeEnv tcg' newTypeEnv
-      pure (tcg'', adaptAccumOutput accum)
+      pure (tcg', adaptAccumOutput accum)
   where
     initialAccum =
       AdaptAccum
