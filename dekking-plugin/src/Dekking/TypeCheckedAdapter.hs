@@ -203,16 +203,12 @@ mkCafId moduule loc ty = do
   let occ = mkVarOcc (cafOccString moduule loc)
       info = vanillaIdInfo `setInlinePragInfo` cafOpaquePragma
   name <- newGlobalBinder moduule occ noSrcSpan
-  let i = mkVanillaGlobalWithInfo name (cafTypeFor ty) info
-  liftIO $
-    putStrLn $
-      "DEKKING-DEBUG: "
-        ++ occNameString occ
-        ++ " exported="
-        ++ show (isExportedId i)
-        ++ " isGlobalId="
-        ++ show (isGlobalId i)
-  pure i
+  -- Use 'LocalId Exported' (mkExportedLocalId) rather than 'GlobalId'
+  -- (mkVanillaGlobal) so the demand analyser tracks the CAF as a local
+  -- top-level binding rather than treating it like an imported function.
+  -- The 'Exported' flag ensures 'isExportedId' is True so the binding is
+  -- preserved as a root.
+  pure $ mkExportedLocalVar VanillaId name (cafTypeFor ty) info
 
 -- | Stable, source-location-derived occ name for a CAF. We include the module
 -- name to avoid collisions when one adapted module imports another.
