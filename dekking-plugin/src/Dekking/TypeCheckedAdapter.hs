@@ -28,7 +28,7 @@ import qualified Data.Set as S
 import qualified Data.Text as T
 import Dekking.Coverable
 import GHC hiding (moduleName, typeKind)
-import GHC.Core.Type (typeHasFixedRuntimeRep, typeKind)
+import GHC.Core.Type (typeKind)
 import GHC.Data.Bag
 import GHC.Hs.Syn.Type (hsExprType)
 import GHC.Iface.Env (lookupOrig, newGlobalBinder)
