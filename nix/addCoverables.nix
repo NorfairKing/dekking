@@ -60,6 +60,7 @@ in
     # build-depends in the to-cover haskell package's cabal file.
     "--ghc-option=-package=dekking-value"
     "--ghc-option=-ddump-stg-final"
+    "--ghc-option=-ddump-ds-preopt"
     "--ghc-option=-dsuppress-all"
   ];
   buildDepends = (old.buildDepends or [ ]) ++ [
