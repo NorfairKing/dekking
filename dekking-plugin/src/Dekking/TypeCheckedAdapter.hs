@@ -1,49 +1,49 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RecordWildCards #-}
 
 -- | Post-typecheck source adapter.
 --
--- This module operates on the typechecked AST (GhcTc) rather than the parsed
+-- This module operates on the typechecked AST ('GhcTc') rather than the parsed
 -- AST. The motivation is that the source-to-source transformation we want to
--- perform — wrapping every expression e with 'caf e' — can fail to type-check
+-- perform — wrapping every expression @e@ with @caf e@ — can fail to type-check
 -- in the parsed-AST plugin when the original program relies on subtle features
 -- like impredicative type instantiation.
 --
--- By operating after typechecking, we sidestep those problems: the typechecker
+-- By operating after type-checking, we sidestep those problems: the typechecker
 -- has already accepted the program and elaborated all type/dictionary
--- applications. We then add our wrappers as elaborated AST, including any
--- needed type applications via 'HsWrap'.
+-- applications. We then add our wrappers as elaborated AST, including the type
+-- application via 'HsWrap'.
 --
--- Pass A (current): walk the typechecked binds and collect coverable source
--- locations. Do NOT modify expressions yet. The point is to validate the
--- traversal against the e2e syntax test.
+-- See 'ThePlanTM' for the value-level adapter we wrap with.
 module Dekking.TypeCheckedAdapter
   ( adaptTcGblEnv,
-    AdaptEnv (..),
     AdaptOutput (..),
     unitToString,
   )
 where
 
 import Control.Monad
-import Control.Monad.Reader
-import Control.Monad.Writer.Strict
 import qualified Data.Set as S
 import qualified Data.Text as T
 import Dekking.Coverable
 import GHC hiding (moduleName)
+import GHC.Builtin.Types.Prim (alphaTy, alphaTyVar)
 import GHC.Data.Bag
-import GHC.Plugins as GHC
-import GHC.Tc.Types (TcGblEnv (..))
+import GHC.Hs.Syn.Type (hsExprType)
+import GHC.Iface.Env (lookupOrig, newGlobalBinder)
+import GHC.Iface.Load (loadInterfaceForModule)
+import GHC.Plugins as GHC hiding ((<>))
+import GHC.Tc.Types (TcGblEnv (..), TcM)
+import GHC.Tc.Types.Evidence (HsWrapper (..))
+import GHC.Tc.Utils.Env (tcExtendGlobalEnv, tcLookupId)
+import GHC.Types.SourceText (SourceText (..))
 
-data AdaptEnv = AdaptEnv
-  { adaptEnvModule :: !GHC.Module,
-    adaptEnvTopLevelBinding :: !(Maybe String)
-  }
-
+-- | Output of the adapter pass, in addition to the rewritten 'TcGblEnv'.
 newtype AdaptOutput = AdaptOutput
   { adaptOutputCoverables :: S.Set (Coverable Expression)
   }
+  deriving (Show, Eq)
 
 instance Semigroup AdaptOutput where
   a <> b = AdaptOutput (adaptOutputCoverables a `S.union` adaptOutputCoverables b)
@@ -51,164 +51,310 @@ instance Semigroup AdaptOutput where
 instance Monoid AdaptOutput where
   mempty = AdaptOutput S.empty
 
-type AdaptM = WriterT AdaptOutput (ReaderT AdaptEnv IO)
-
-addExpression :: Coverable Expression -> AdaptM ()
-addExpression e = tell (AdaptOutput (S.singleton e))
-
--- | Run a traversal of the typechecked global env. Returns the unchanged env
--- (Pass A: no modification yet) along with the collected coverables.
-adaptTcGblEnv ::
-  GHC.Module ->
-  [CoverAnnotation] ->
-  TcGblEnv ->
-  IO (TcGblEnv, AdaptOutput)
-adaptTcGblEnv moduule annotations tcg = do
-  if DontCoverModule `elem` annotations
-    then pure (tcg, mempty)
-    else do
-      putStrLn $ "Adapting module (typechecked): " ++ moduleNameString (moduleName moduule)
-      ((), output) <-
-        runReaderT
-          ( runWriterT
-              (traverseLBinds annotations (tcg_binds tcg))
-          )
-          AdaptEnv
-            { adaptEnvModule = moduule,
-              adaptEnvTopLevelBinding = Nothing
-            }
-      pure (tcg, output)
-
 -- | Annotations that disable coverage; matches the GhcPs-side definition.
--- [ref:DisablingCoverage]
+-- See [ref:DisablingCoverage].
 data CoverAnnotation
   = DontCoverModule
   | DontCoverFunction String
   deriving (Show, Eq)
 
--- TODO Pass B: gather 'NOCOVER' annotations from 'tcg_anns' (or from the
--- 'tcg_rn_decls' field, which preserves the original 'AnnD' declarations
--- if the plugin asks for them).
+-- | Environment threaded through the traversal.
+data AdaptEnv = AdaptEnv
+  { adaptEnvModule :: !GHC.Module,
+    adaptEnvTopLevelBinding :: !(Maybe String),
+    -- | The 'Id' of @Dekking.ValueLevelAdapter.adaptValue@, fully resolved.
+    adaptEnvAdaptValueId :: !Id
+  }
 
-traverseLBinds :: [CoverAnnotation] -> LHsBinds GhcTc -> AdaptM ()
-traverseLBinds annotations = mapBagM_ (traverseLBind annotations)
+-- | Mutable accumulator: collected coverables, and the list of new top-level
+-- CAFs to splice into 'tcg_binds'.
+data AdaptAccum = AdaptAccum
+  { adaptAccumOutput :: !AdaptOutput,
+    adaptAccumNewIds :: ![Id],
+    adaptAccumNewBinds :: ![LHsBindLR GhcTc GhcTc]
+  }
 
-traverseLBind :: [CoverAnnotation] -> LHsBindLR GhcTc GhcTc -> AdaptM ()
-traverseLBind annotations = traverse_ (traverseBind annotations) . unLocA
+instance Semigroup AdaptAccum where
+  a <> b =
+    AdaptAccum
+      { adaptAccumOutput = adaptAccumOutput a <> adaptAccumOutput b,
+        adaptAccumNewIds = adaptAccumNewIds a <> adaptAccumNewIds b,
+        adaptAccumNewBinds = adaptAccumNewBinds a <> adaptAccumNewBinds b
+      }
+
+instance Monoid AdaptAccum where
+  mempty = AdaptAccum mempty [] []
+
+-- | Run the post-typecheck adaptation: collect coverables, rewrite every
+-- leaf expression to be wrapped by a per-location CAF, and synthesise the
+-- CAFs themselves as new top-level bindings.
+adaptTcGblEnv ::
+  GHC.Module ->
+  [CoverAnnotation] ->
+  TcGblEnv ->
+  TcM (TcGblEnv, AdaptOutput)
+adaptTcGblEnv moduule annotations tcg
+  | DontCoverModule `elem` annotations = pure (tcg, mempty)
+  | otherwise = do
+      liftIO $ putStrLn $ "Adapting module (typechecked): " ++ moduleNameString (moduleName moduule)
+      adaptValueId <- lookupAdaptValue
+      let env =
+            AdaptEnv
+              { adaptEnvModule = moduule,
+                adaptEnvTopLevelBinding = Nothing,
+                adaptEnvAdaptValueId = adaptValueId
+              }
+      (newBinds, accum) <- runStateT' mempty $ adaptLBinds env annotations (tcg_binds tcg)
+      let extraBinds = listToBag (adaptAccumNewBinds accum)
+          tcg' = tcg {tcg_binds = newBinds `unionBags` extraBinds}
+      -- Register the new top-level CAF Ids in the global type environment so
+      -- downstream desugaring/codegen can find them.
+      tcg'' <- tcExtendGlobalEnv (map AnId (adaptAccumNewIds accum)) (pure tcg')
+      pure (tcg'', adaptAccumOutput accum)
   where
-    unLocA :: GenLocated l e -> e
-    unLocA (L _ e) = e
-    traverse_ f x = void (f x)
+    runStateT' :: AdaptAccum -> StateAdapt a -> TcM (a, AdaptAccum)
+    runStateT' s m = runStateAdapt m s
 
-traverseBind :: [CoverAnnotation] -> HsBindLR GhcTc GhcTc -> AdaptM ()
-traverseBind annotations = \case
-  FunBind _ name matchGroup ->
+-- A small handwritten StateT over TcM to avoid pulling in transformers'
+-- StateT/WriterT into a module that already depends on a lot of GHC innards.
+newtype StateAdapt a = StateAdapt {runStateAdapt :: AdaptAccum -> TcM (a, AdaptAccum)}
+
+instance Functor StateAdapt where
+  fmap f (StateAdapt g) = StateAdapt $ \s -> do
+    (a, s') <- g s
+    pure (f a, s')
+
+instance Applicative StateAdapt where
+  pure x = StateAdapt $ \s -> pure (x, s)
+  StateAdapt f <*> StateAdapt g = StateAdapt $ \s -> do
+    (h, s1) <- f s
+    (a, s2) <- g s1
+    pure (h a, s2)
+
+instance Monad StateAdapt where
+  return = pure
+  StateAdapt g >>= k = StateAdapt $ \s -> do
+    (a, s') <- g s
+    runStateAdapt (k a) s'
+
+liftTc :: TcM a -> StateAdapt a
+liftTc m = StateAdapt $ \s -> do
+  a <- m
+  pure (a, s)
+
+addCoverable :: Coverable Expression -> StateAdapt ()
+addCoverable c = StateAdapt $ \s ->
+  pure ((), s {adaptAccumOutput = adaptAccumOutput s <> AdaptOutput (S.singleton c)})
+
+addCaf :: Id -> LHsBindLR GhcTc GhcTc -> StateAdapt ()
+addCaf i b = StateAdapt $ \s ->
+  pure
+    ( (),
+      s
+        { adaptAccumNewIds = i : adaptAccumNewIds s,
+          adaptAccumNewBinds = b : adaptAccumNewBinds s
+        }
+    )
+
+-- | Look up 'Dekking.ValueLevelAdapter.adaptValue' as a fully-resolved 'Id',
+-- loading the interface if needed.
+lookupAdaptValue :: TcM Id
+lookupAdaptValue = do
+  let modName = mkModuleName "Dekking.ValueLevelAdapter"
+      pkg = stringToUnit "dekking-value"
+      mod_ = mkModule pkg modName
+  _ <- loadInterfaceForModule (text "dekking plugin loading adaptValue") mod_
+  name <- lookupOrig mod_ (mkVarOcc "adaptValue")
+  tcLookupId name
+
+-- | Build the type @forall a. a -> a@ used for our per-location CAFs.
+cafType :: Type
+cafType = mkSpecForAllTys [alphaTyVar] (mkVisFunTyMany alphaTy alphaTy)
+
+-- | NOINLINE pragma to attach to the CAF Ids.
+cafNoInlinePragma :: InlinePragma
+cafNoInlinePragma =
+  defaultInlinePragma
+    { inl_inline = NoInline (SourceText (fsLit "NOINLINE"))
+    }
+
+-- | Construct a fresh top-level 'Id' for the CAF at a given location.
+mkCafId :: GHC.Module -> Location -> TcM Id
+mkCafId moduule loc = do
+  let occ = mkVarOcc (cafOccString moduule loc)
+      info = vanillaIdInfo `setInlinePragInfo` cafNoInlinePragma
+  name <- newGlobalBinder moduule occ noSrcSpan
+  pure $ mkVanillaGlobalWithInfo name cafType info
+
+-- | Stable, source-location-derived occ name for a CAF. We include the module
+-- name to avoid collisions when one adapted module imports another.
+cafOccString :: GHC.Module -> Location -> String
+cafOccString moduule Location {..} =
+  "_dekking_"
+    ++ map sanitize (moduleNameString (moduleName moduule))
+    ++ "_"
+    ++ show locationLine
+    ++ "_"
+    ++ show locationColumnStart
+    ++ "_"
+    ++ show locationColumnEnd
+  where
+    sanitize '.' = '_'
+    sanitize c = c
+
+-- | Construct the CAF binding for a given location:
+--
+-- > _dekking_…_… = adaptValue "<location-string>"
+mkCafBind :: Id -> Id -> String -> LHsBindLR GhcTc GhcTc
+mkCafBind adaptValueId cafId locStr =
+  let rhs =
+        noLocA $
+          HsApp
+            NoExtField
+            (noLocA (HsVar NoExtField (noLocA adaptValueId)))
+            (noLocA (HsLit NoExtField (HsString NoSourceText (mkFastString locStr))))
+   in mkVarBind cafId rhs
+
+mkLocString :: GHC.Module -> Location -> String
+mkLocString moduule loc =
+  unwords
+    [ unitToString (moduleUnit moduule),
+      moduleNameString (moduleName moduule),
+      locationString loc
+    ]
+
+-- | Wrap a typechecked expression @e :: τ@ as @caf @τ e@ where @caf :: forall a. a -> a@.
+applyCaf :: Id -> LHsExpr GhcTc -> LHsExpr GhcTc
+applyCaf cafId le =
+  let ty = hsExprType (unLoc le)
+      cafApplied =
+        noLocA $
+          mkHsWrap (WpTyApp ty) (HsVar NoExtField (noLocA cafId))
+   in noLocA (HsApp NoExtField cafApplied le)
+
+adaptLBinds :: AdaptEnv -> [CoverAnnotation] -> LHsBinds GhcTc -> StateAdapt (LHsBinds GhcTc)
+adaptLBinds env annotations = mapBagM (adaptLBind env annotations)
+
+adaptLBind :: AdaptEnv -> [CoverAnnotation] -> LHsBindLR GhcTc GhcTc -> StateAdapt (LHsBindLR GhcTc GhcTc)
+adaptLBind env annotations (L l b) = L l <$> adaptBind env annotations b
+
+adaptBind :: AdaptEnv -> [CoverAnnotation] -> HsBindLR GhcTc GhcTc -> StateAdapt (HsBindLR GhcTc GhcTc)
+adaptBind env annotations = \case
+  FunBind x name matchGroup ->
     let bindName = occNameString (occName (unLoc name))
      in if DontCoverFunction bindName `elem` annotations
-          then pure ()
+          then pure (FunBind x name matchGroup)
           else
-            local (\env -> env {adaptEnvTopLevelBinding = Just bindName}) $
-              traverseMatchGroup matchGroup
-  PatBind _ _ _ grhss -> traverseGRHSs grhss
-  VarBind {} -> pure ()
-  PatSynBind {} -> pure ()
-  -- AbsBinds appears in GhcTc via the XHsBindsLR extension; it wraps a
-  -- bag of binds with abstracted tyvars/dictionaries, see Note [AbsBinds].
-  XHsBindsLR (AbsBinds {abs_binds = bs}) -> traverseLBinds annotations bs
+            FunBind x name
+              <$> adaptMatchGroup (env {adaptEnvTopLevelBinding = Just bindName}) matchGroup
+  PatBind x pat mult grhss -> PatBind x pat mult <$> adaptGRHSs env grhss
+  b@VarBind {} -> pure b
+  b@PatSynBind {} -> pure b
+  -- 'AbsBinds' appears post-typecheck via XHsBindsLR.
+  XHsBindsLR ab@AbsBinds {abs_binds = bs} -> do
+    bs' <- adaptLBinds env annotations bs
+    pure $ XHsBindsLR (ab {abs_binds = bs'})
 
-traverseMatchGroup :: MatchGroup GhcTc (LHsExpr GhcTc) -> AdaptM ()
-traverseMatchGroup = \case
-  MG _ alts -> mapM_ (traverseLMatch . unLocA) (unLocA alts)
-  where
-    unLocA :: GenLocated l e -> e
-    unLocA (L _ e) = e
+adaptMatchGroup ::
+  AdaptEnv ->
+  MatchGroup GhcTc (LHsExpr GhcTc) ->
+  StateAdapt (MatchGroup GhcTc (LHsExpr GhcTc))
+adaptMatchGroup env = \case
+  MG x (L l alts) -> do
+    alts' <- mapM (adaptLMatch env) alts
+    pure (MG x (L l alts'))
 
-traverseLMatch :: Match GhcTc (LHsExpr GhcTc) -> AdaptM ()
-traverseLMatch = \case
-  Match _ _ _ body -> traverseGRHSs body
+adaptLMatch ::
+  AdaptEnv ->
+  LMatch GhcTc (LHsExpr GhcTc) ->
+  StateAdapt (LMatch GhcTc (LHsExpr GhcTc))
+adaptLMatch env (L l m) = L l <$> adaptMatch env m
 
-traverseGRHSs :: GRHSs GhcTc (LHsExpr GhcTc) -> AdaptM ()
-traverseGRHSs = \case
-  GRHSs _ rhs localBinds -> do
-    mapM_ (traverseGRHS . unLocA) rhs
-    traverseHsLocalBinds localBinds
-  where
-    unLocA :: GenLocated l e -> e
-    unLocA (L _ e) = e
+adaptMatch ::
+  AdaptEnv ->
+  Match GhcTc (LHsExpr GhcTc) ->
+  StateAdapt (Match GhcTc (LHsExpr GhcTc))
+adaptMatch env (Match x ctx pats body) = Match x ctx pats <$> adaptGRHSs env body
 
-traverseGRHS :: GRHS GhcTc (LHsExpr GhcTc) -> AdaptM ()
-traverseGRHS = \case
-  GRHS _ _ body -> traverseLExpr body
+adaptGRHSs ::
+  AdaptEnv ->
+  GRHSs GhcTc (LHsExpr GhcTc) ->
+  StateAdapt (GRHSs GhcTc (LHsExpr GhcTc))
+adaptGRHSs env (GRHSs x rhs localBinds) = do
+  rhs' <- mapM (adaptLGRHS env) rhs
+  localBinds' <- adaptHsLocalBinds env localBinds
+  pure (GRHSs x rhs' localBinds')
 
-traverseHsLocalBinds :: HsLocalBinds GhcTc -> AdaptM ()
-traverseHsLocalBinds = \case
-  HsValBinds _ valBinds -> traverseValBinds valBinds
-  _ -> pure ()
+adaptLGRHS ::
+  AdaptEnv ->
+  LGRHS GhcTc (LHsExpr GhcTc) ->
+  StateAdapt (LGRHS GhcTc (LHsExpr GhcTc))
+adaptLGRHS env (L l (GRHS x guards body)) = L l . GRHS x guards <$> adaptLExpr env body
 
-traverseValBinds :: HsValBindsLR GhcTc GhcTc -> AdaptM ()
-traverseValBinds = \case
-  ValBinds _ binds _ -> mapBagM_ (traverseLBind []) binds
-  XValBindsLR (NValBinds binds _) ->
-    forM_ binds $ \(_, bs) -> mapBagM_ (traverseLBind []) bs
+adaptHsLocalBinds :: AdaptEnv -> HsLocalBinds GhcTc -> StateAdapt (HsLocalBinds GhcTc)
+adaptHsLocalBinds env = \case
+  HsValBinds x vb -> HsValBinds x <$> adaptValBinds env vb
+  lbs -> pure lbs
 
-traverseLExpr :: LHsExpr GhcTc -> AdaptM ()
-traverseLExpr le = traverseExpr (spanLocation (getLocA le)) (unLocA le)
-  where
-    unLocA :: GenLocated l e -> e
-    unLocA (L _ e) = e
+adaptValBinds :: AdaptEnv -> HsValBindsLR GhcTc GhcTc -> StateAdapt (HsValBindsLR GhcTc GhcTc)
+adaptValBinds env = \case
+  ValBinds x binds sigs -> do
+    binds' <- mapBagM (adaptLBind env []) binds
+    pure (ValBinds x binds' sigs)
+  XValBindsLR (NValBinds groups sigs) -> do
+    groups' <- forM groups $ \(rf, bs) -> do
+      bs' <- mapBagM (adaptLBind env []) bs
+      pure (rf, bs')
+    pure (XValBindsLR (NValBinds groups' sigs))
 
--- | The main traversal. For each "leaf-like" expression form we record a
--- coverable location. For compound forms we recurse into sub-expressions. We
--- never wrap anything in this pass (Pass A).
--- | Traverse an expression with its optional source location.
+-- | Traverse and rewrite an expression.
 --
--- The location is 'Nothing' for compiler-generated nodes (e.g. the synthetic
--- '(>>)' application inserted by the do-block desugaring). We still recurse
--- into such nodes to find user-written sub-expressions; we just do not
--- record a coverable at the synthetic location.
-traverseExpr :: Maybe Location -> HsExpr GhcTc -> AdaptM ()
-traverseExpr mLoc e = do
-  topLevel <- asks adaptEnvTopLevelBinding
-  let recordCoverable mName = forM_ mLoc $ \loc ->
-        addExpression
-          Coverable
-            { coverableValue =
-                Expression
-                  { expressionIdentifier = mName,
-                    expressionTopLevelBinding = topLevel
-                  },
-              coverableLocation = loc
-            }
+-- For "leaf-like" forms ('HsVar', 'HsLit', etc.) we record a coverable and
+-- wrap the expression in a per-location CAF (provided we have a real source
+-- location). For compound forms we recurse into sub-expressions.
+adaptLExpr :: AdaptEnv -> LHsExpr GhcTc -> StateAdapt (LHsExpr GhcTc)
+adaptLExpr env le = adaptExpr env (spanLocation (getLocA le)) le
+
+-- | Adapt the located expression, given the optional source location of its
+-- outer @LocatedA@ wrapper.
+adaptExpr :: AdaptEnv -> Maybe Location -> LHsExpr GhcTc -> StateAdapt (LHsExpr GhcTc)
+adaptExpr env mLoc le@(L l e) =
   case e of
-    HsVar _ (L _ idd) -> recordCoverable (Just (occNameString (occName idd)))
-    HsUnboundVar {} -> pure ()
-    HsRecSel {} -> pure ()
-    HsOverLit {} -> recordCoverable Nothing
-    HsLit {} -> recordCoverable Nothing
-    HsLam _ _ mg -> traverseMatchGroup mg
-    HsApp _ left right -> traverseLExpr left >> traverseLExpr right
-    HsAppType _ body _ -> traverseLExpr body
-    NegApp _ body _ -> traverseLExpr body
-    HsPar _ body -> traverseLExpr body
-    ExplicitTuple _ args _ -> mapM_ traverseTupArg args
-    ExplicitSum _ _ _ body -> traverseLExpr body
-    HsCase _ scrut mg -> traverseLExpr scrut >> traverseMatchGroup mg
-    HsIf _ condE thenE elseE -> traverseLExpr condE >> traverseLExpr thenE >> traverseLExpr elseE
-    HsMultiIf _ alts -> mapM_ (traverseGRHS . unLocA) alts
-    HsLet _ lbs body -> traverseHsLocalBinds lbs >> traverseLExpr body
-    HsDo _ _ stmts -> mapM_ (traverseExprLStmt . unLocA) (unLocA stmts)
-    ExplicitList _ bodies -> mapM_ traverseLExpr bodies
-    RecordCon _ _ binds -> traverseRecordBinds binds
-    ArithSeq _ _ info -> traverseArithSeqInfo info
-    HsTypedBracket {} -> pure ()
-    HsUntypedBracket {} -> pure ()
-    HsTypedSplice {} -> pure ()
-    HsProc {} -> pure ()
-    HsStatic _ body -> traverseLExpr body
-    HsPragE _ _ body -> traverseLExpr body
-    -- Forms whose 'GhcTc' extension is 'DataConCantHappen': the renamer or
-    -- typechecker has rewritten these into other expressions, so they cannot
-    -- appear here. Match them so the patterns are exhaustive.
+    HsVar _ (L _ idd) -> wrapLeaf (Just (occNameString (occName idd)))
+    HsUnboundVar {} -> pure le
+    HsRecSel {} -> pure le
+    HsOverLit {} -> wrapLeaf Nothing
+    HsLit {} -> wrapLeaf Nothing
+    HsLam x v mg -> rebuild $ HsLam x v <$> adaptMatchGroup env mg
+    HsApp x left right -> rebuild $ HsApp x <$> adaptLExpr env left <*> adaptLExpr env right
+    HsAppType x body wc -> rebuild $ (\b -> HsAppType x b wc) <$> adaptLExpr env body
+    NegApp x body se -> rebuild $ (\b -> NegApp x b se) <$> adaptLExpr env body
+    HsPar x body -> rebuild $ HsPar x <$> adaptLExpr env body
+    ExplicitTuple x args boxity ->
+      rebuild $ (\as -> ExplicitTuple x as boxity) <$> mapM (adaptTupArg env) args
+    ExplicitSum x ct a body -> rebuild $ ExplicitSum x ct a <$> adaptLExpr env body
+    HsCase x scrut mg ->
+      rebuild $ HsCase x <$> adaptLExpr env scrut <*> adaptMatchGroup env mg
+    HsIf x c t el ->
+      rebuild $ HsIf x <$> adaptLExpr env c <*> adaptLExpr env t <*> adaptLExpr env el
+    HsMultiIf x alts ->
+      rebuild $ HsMultiIf x <$> mapM (adaptLGRHS env) alts
+    HsLet x lbs body ->
+      rebuild $ HsLet x <$> adaptHsLocalBinds env lbs <*> adaptLExpr env body
+    HsDo x ctx (L sl stmts) -> rebuild $ do
+      stmts' <- mapM (adaptExprLStmt env) stmts
+      pure (HsDo x ctx (L sl stmts'))
+    ExplicitList x bodies -> rebuild $ ExplicitList x <$> mapM (adaptLExpr env) bodies
+    RecordCon x name binds -> rebuild $ RecordCon x name <$> adaptRecordBinds env binds
+    ArithSeq x se info -> rebuild $ ArithSeq x se <$> adaptArithSeqInfo env info
+    HsTypedBracket {} -> pure le
+    HsUntypedBracket {} -> pure le
+    HsTypedSplice {} -> pure le
+    HsProc {} -> pure le
+    HsStatic x body -> rebuild $ HsStatic x <$> adaptLExpr env body
+    HsPragE x p body -> rebuild $ HsPragE x p <$> adaptLExpr env body
+    ExprWithTySig x body sig -> rebuild $ (\b -> ExprWithTySig x b sig) <$> adaptLExpr env body
+    -- Forms whose 'GhcTc' extension is 'DataConCantHappen'.
     HsOverLabel x _ _ -> dataConCantHappen x
     HsIPVar x _ -> dataConCantHappen x
     OpApp x _ _ _ -> dataConCantHappen x
@@ -219,54 +365,89 @@ traverseExpr mLoc e = do
     HsProjection {proj_ext = x} -> dataConCantHappen x
     HsUntypedSplice x _ -> dataConCantHappen x
     HsEmbTy x _ -> dataConCantHappen x
-    ExprWithTySig _ body _ -> traverseLExpr body
-    -- GhcTc-specific extension forms
-    XExpr xtc -> traverseXExprGhcTc mLoc xtc
+    XExpr xtc -> adaptXExprGhcTc env mLoc l xtc
   where
-    unLocA :: GenLocated l e -> e
-    unLocA (L _ e') = e'
+    -- Reconstruct a compound expression at the same location without wrapping.
+    rebuild :: StateAdapt (HsExpr GhcTc) -> StateAdapt (LHsExpr GhcTc)
+    rebuild me = L l <$> me
 
-traverseXExprGhcTc :: Maybe Location -> XXExprGhcTc -> AdaptM ()
-traverseXExprGhcTc mLoc = \case
-  WrapExpr (HsWrap _ inner) -> traverseExpr mLoc inner
-  ExpandedThingTc _ expanded -> traverseExpr mLoc expanded
-  ConLikeTc {} -> pure ()
-  HsTick _ body -> traverseLExpr body
-  HsBinTick _ _ body -> traverseLExpr body
+    -- Record a coverable at the current location (if any) and wrap the leaf
+    -- expression with our per-location CAF.
+    wrapLeaf :: Maybe String -> StateAdapt (LHsExpr GhcTc)
+    wrapLeaf mIdent = case mLoc of
+      Nothing -> pure le
+      Just loc -> do
+        addCoverable
+          Coverable
+            { coverableValue =
+                Expression
+                  { expressionIdentifier = mIdent,
+                    expressionTopLevelBinding = adaptEnvTopLevelBinding env
+                  },
+              coverableLocation = loc
+            }
+        cafId <- liftTc $ mkCafId (adaptEnvModule env) loc
+        let locStr = mkLocString (adaptEnvModule env) loc
+            bind = mkCafBind (adaptEnvAdaptValueId env) cafId locStr
+        addCaf cafId bind
+        pure (applyCaf cafId le)
 
-traverseTupArg :: HsTupArg GhcTc -> AdaptM ()
-traverseTupArg = \case
-  Present _ body -> traverseLExpr body
-  Missing _ -> pure ()
+adaptXExprGhcTc ::
+  AdaptEnv ->
+  Maybe Location ->
+  SrcSpanAnnA ->
+  XXExprGhcTc ->
+  StateAdapt (LHsExpr GhcTc)
+adaptXExprGhcTc env mLoc l = \case
+  WrapExpr (HsWrap w inner) -> do
+    inner' <- adaptExpr env mLoc (L l inner)
+    pure (L l (XExpr (WrapExpr (HsWrap w (unLoc inner')))))
+  ExpandedThingTc orig expanded -> do
+    expanded' <- adaptExpr env mLoc (L l expanded)
+    pure (L l (XExpr (ExpandedThingTc orig (unLoc expanded'))))
+  c@ConLikeTc {} -> pure (L l (XExpr c))
+  HsTick t body -> do
+    body' <- adaptLExpr env body
+    pure (L l (XExpr (HsTick t body')))
+  HsBinTick a b body -> do
+    body' <- adaptLExpr env body
+    pure (L l (XExpr (HsBinTick a b body')))
 
-traverseRecordBinds :: HsRecordBinds GhcTc -> AdaptM ()
-traverseRecordBinds = \case
-  HsRecFields fields _ -> mapM_ (traverseHsRecField' . unLocA) fields
-  where
-    unLocA :: GenLocated l e -> e
-    unLocA (L _ e) = e
+adaptTupArg :: AdaptEnv -> HsTupArg GhcTc -> StateAdapt (HsTupArg GhcTc)
+adaptTupArg env = \case
+  Present x body -> Present x <$> adaptLExpr env body
+  m@Missing {} -> pure m
 
-traverseHsRecField' :: HsRecField id (LHsExpr GhcTc) -> AdaptM ()
-traverseHsRecField' = \case
-  HsFieldBind _ _ e _ -> traverseLExpr e
+adaptRecordBinds :: AdaptEnv -> HsRecordBinds GhcTc -> StateAdapt (HsRecordBinds GhcTc)
+adaptRecordBinds env (HsRecFields fields md) = do
+  fields' <- mapM (adaptLHsRecField env) fields
+  pure (HsRecFields fields' md)
 
-traverseArithSeqInfo :: ArithSeqInfo GhcTc -> AdaptM ()
-traverseArithSeqInfo = \case
-  From a -> traverseLExpr a
-  FromThen a b -> traverseLExpr a >> traverseLExpr b
-  FromTo a b -> traverseLExpr a >> traverseLExpr b
-  FromThenTo a b c -> traverseLExpr a >> traverseLExpr b >> traverseLExpr c
+adaptLHsRecField ::
+  AdaptEnv ->
+  LHsRecField GhcTc (LHsExpr GhcTc) ->
+  StateAdapt (LHsRecField GhcTc (LHsExpr GhcTc))
+adaptLHsRecField env (L l (HsFieldBind ex i e b)) =
+  L l . (\e' -> HsFieldBind ex i e' b) <$> adaptLExpr env e
 
-traverseExprLStmt :: StmtLR GhcTc GhcTc (LHsExpr GhcTc) -> AdaptM ()
-traverseExprLStmt = \case
-  LastStmt _ e _ _ -> traverseLExpr e
-  BindStmt _ _ e -> traverseLExpr e
-  BodyStmt _ e _ _ -> traverseLExpr e
-  LetStmt _ lbs -> traverseHsLocalBinds lbs
-  ParStmt {} -> pure ()
-  TransStmt {} -> pure ()
-  RecStmt {} -> pure ()
-  ApplicativeStmt {} -> pure ()
+adaptArithSeqInfo :: AdaptEnv -> ArithSeqInfo GhcTc -> StateAdapt (ArithSeqInfo GhcTc)
+adaptArithSeqInfo env = \case
+  From a -> From <$> adaptLExpr env a
+  FromThen a b -> FromThen <$> adaptLExpr env a <*> adaptLExpr env b
+  FromTo a b -> FromTo <$> adaptLExpr env a <*> adaptLExpr env b
+  FromThenTo a b c -> FromThenTo <$> adaptLExpr env a <*> adaptLExpr env b <*> adaptLExpr env c
+
+adaptExprLStmt :: AdaptEnv -> ExprLStmt GhcTc -> StateAdapt (ExprLStmt GhcTc)
+adaptExprLStmt env (L l s) =
+  L l <$> case s of
+    LastStmt x e mb se -> (\e' -> LastStmt x e' mb se) <$> adaptLExpr env e
+    BindStmt x p e -> BindStmt x p <$> adaptLExpr env e
+    BodyStmt x e se1 se2 -> (\e' -> BodyStmt x e' se1 se2) <$> adaptLExpr env e
+    LetStmt x lbs -> LetStmt x <$> adaptHsLocalBinds env lbs
+    s'@ParStmt {} -> pure s'
+    s'@TransStmt {} -> pure s'
+    s'@RecStmt {} -> pure s'
+    s'@ApplicativeStmt {} -> pure s'
 
 spanLocation :: SrcSpan -> Maybe Location
 spanLocation = \case

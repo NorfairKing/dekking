@@ -59,8 +59,7 @@ adaptTypeCheckResult es ms tcg = do
   if "Paths_" `isPrefixOf` moduleNameString mn || moduleNameString mn `elem` exceptionModules
     then pure tcg
     else do
-      -- Pass A: collect coverables only; do not modify tcg_binds.
-      (tcg', output) <- liftIO $ adaptTcGblEnv m [] tcg
+      (tcg', output) <- adaptTcGblEnv m [] tcg
       let coverables = ModuleCoverables {moduleCoverablesExpressions = adaptOutputCoverables output}
       forM_ (ml_hs_file (ms_location ms)) $ \sourceFile ->
         liftIO $ do
