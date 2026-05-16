@@ -27,12 +27,13 @@ import Control.Monad
 import qualified Data.Set as S
 import qualified Data.Text as T
 import Dekking.Coverable
-import GHC hiding (moduleName)
+import GHC hiding (moduleName, typeKind)
+import GHC.Core.Type (typeHasFixedRuntimeRep, typeKind)
 import GHC.Data.Bag
 import GHC.Hs.Syn.Type (hsExprType)
 import GHC.Iface.Env (lookupOrig, newGlobalBinder)
 import GHC.Iface.Load (loadSrcInterface)
-import GHC.Plugins as GHC hiding ((<>))
+import GHC.Plugins as GHC hiding (typeKind, (<>))
 import GHC.Tc.Types (TcGblEnv (..), TcM)
 import GHC.Tc.Types.Evidence (HsWrapper (..))
 import GHC.Tc.Utils.Env (setGlobalTypeEnv, tcLookupId)
@@ -411,21 +412,36 @@ adaptExpr env mLoc le@(L l e) =
     wrapLeaf mIdent = case mLoc of
       Nothing -> pure le
       Just loc -> do
-        addCoverable
-          Coverable
-            { coverableValue =
-                Expression
-                  { expressionIdentifier = mIdent,
-                    expressionTopLevelBinding = adaptEnvTopLevelBinding env
-                  },
-              coverableLocation = loc
-            }
         let ty = hsExprType (unLoc le)
-        cafId <- liftTc $ mkCafId (adaptEnvModule env) loc ty
-        let locStr = mkLocString (adaptEnvModule env) loc
-            bind = mkCafBind (adaptEnvAdaptValueId env) cafId ty locStr
-        addCaf cafId bind
-        pure (applyCaf cafId le)
+        -- Only wrap expressions whose type has kind 'Type' (lifted) AND has a
+        -- fixed runtime representation throughout. The runtime-rep check
+        -- recurses into nested 'forall' and function-result positions, so it
+        -- catches polymorphic types like 'forall (r :: RuntimeRep) (a :: TYPE
+        -- r). Int -> a' whose outer kind is 'Type' but whose contents are
+        -- rep-polymorphic. Without this guard, later GHC pipeline stages
+        -- (e.g. typePrimRep during code generation) panic on the synthesised
+        -- CAF's type 'τ -> τ'.
+        --
+        -- 'adaptValue :: String -> forall (a :: Type). a -> a' is quantified
+        -- only over lifted types, so wrapping a non-lifted expression also
+        -- produces an ill-kinded AST.
+        if isLiftedTypeKind (typeKind ty) && typeHasFixedRuntimeRep ty
+          then do
+            addCoverable
+              Coverable
+                { coverableValue =
+                    Expression
+                      { expressionIdentifier = mIdent,
+                        expressionTopLevelBinding = adaptEnvTopLevelBinding env
+                      },
+                  coverableLocation = loc
+                }
+            cafId <- liftTc $ mkCafId (adaptEnvModule env) loc ty
+            let locStr = mkLocString (adaptEnvModule env) loc
+                bind = mkCafBind (adaptEnvAdaptValueId env) cafId ty locStr
+            addCaf cafId bind
+            pure (applyCaf cafId le)
+          else pure le
 
 adaptXExprGhcTc ::
   AdaptEnv ->
