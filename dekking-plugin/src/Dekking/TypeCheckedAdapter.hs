@@ -192,7 +192,9 @@ mkCafId moduule loc = do
   let occ = mkVarOcc (cafOccString moduule loc)
       info = vanillaIdInfo `setInlinePragInfo` cafOpaquePragma
   name <- newGlobalBinder moduule occ noSrcSpan
-  pure $ mkVanillaGlobalWithInfo name cafType info
+  let i = mkVanillaGlobalWithInfo name cafType info
+  liftIO $ putStrLn $ "DEKKING-DEBUG: mkCafId " ++ occNameString occ ++ " inl=" ++ show (inl_inline (idInlinePragma i))
+  pure i
 
 -- | Stable, source-location-derived occ name for a CAF. We include the module
 -- name to avoid collisions when one adapted module imports another.
