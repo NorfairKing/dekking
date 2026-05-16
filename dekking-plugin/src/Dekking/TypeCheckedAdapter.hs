@@ -170,18 +170,27 @@ lookupAdaptValue = do
 cafType :: Type
 cafType = mkSpecForAllTys [alphaTyVar] (mkVisFunTyMany alphaTy alphaTy)
 
--- | NOINLINE pragma to attach to the CAF Ids.
-cafNoInlinePragma :: InlinePragma
-cafNoInlinePragma =
+-- | OPAQUE pragma to attach to the CAF Ids.
+--
+-- We use OPAQUE rather than NOINLINE because we need GHC to treat each CAF
+-- as a completely uninterpreted top-level binding: the inliner must not
+-- inline it (NOINLINE would suffice) AND the strictness/demand analyser must
+-- not "see through" its definition to discover that the result is 'id'. If
+-- it did, the wrappers around our wrapped expressions could be eliminated
+-- via worker/wrapper, taking the coverage side-effect with them.
+--
+-- See Note [OPAQUE pragma] in GHC.Types.Basic for the underlying mechanism.
+cafOpaquePragma :: InlinePragma
+cafOpaquePragma =
   defaultInlinePragma
-    { inl_inline = NoInline (SourceText (fsLit "NOINLINE"))
+    { inl_inline = Opaque (SourceText (fsLit "OPAQUE"))
     }
 
 -- | Construct a fresh top-level 'Id' for the CAF at a given location.
 mkCafId :: GHC.Module -> Location -> TcM Id
 mkCafId moduule loc = do
   let occ = mkVarOcc (cafOccString moduule loc)
-      info = vanillaIdInfo `setInlinePragInfo` cafNoInlinePragma
+      info = vanillaIdInfo `setInlinePragInfo` cafOpaquePragma
   name <- newGlobalBinder moduule occ noSrcSpan
   pure $ mkVanillaGlobalWithInfo name cafType info
 
