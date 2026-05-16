@@ -177,6 +177,7 @@ traverseExpr loc e = do
                   },
               coverableLocation = loc
             }
+  liftIO $ putStrLn $ "DEKKING-DEBUG: " ++ showCon e ++ " @ " ++ show (locationLine loc) ++ ":" ++ show (locationColumnStart loc) ++ "-" ++ show (locationColumnEnd loc)
   case e of
     HsVar _ (L _ idd) -> recordCoverable (Just (occNameString (occName idd)))
     HsUnboundVar {} -> pure ()
@@ -265,6 +266,43 @@ traverseExprLStmt = \case
   TransStmt {} -> pure ()
   RecStmt {} -> pure ()
   ApplicativeStmt {} -> pure ()
+
+showCon :: HsExpr GhcTc -> String
+showCon = \case
+  HsVar {} -> "HsVar"
+  HsUnboundVar {} -> "HsUnboundVar"
+  HsRecSel {} -> "HsRecSel"
+  HsOverLit {} -> "HsOverLit"
+  HsLit {} -> "HsLit"
+  HsLam {} -> "HsLam"
+  HsApp {} -> "HsApp"
+  HsAppType {} -> "HsAppType"
+  NegApp {} -> "NegApp"
+  HsPar {} -> "HsPar"
+  ExplicitTuple {} -> "ExplicitTuple"
+  ExplicitSum {} -> "ExplicitSum"
+  HsCase {} -> "HsCase"
+  HsIf {} -> "HsIf"
+  HsMultiIf {} -> "HsMultiIf"
+  HsLet {} -> "HsLet"
+  HsDo {} -> "HsDo"
+  ExplicitList {} -> "ExplicitList"
+  RecordCon {} -> "RecordCon"
+  ArithSeq {} -> "ArithSeq"
+  HsTypedBracket {} -> "HsTypedBracket"
+  HsUntypedBracket {} -> "HsUntypedBracket"
+  HsTypedSplice {} -> "HsTypedSplice"
+  HsProc {} -> "HsProc"
+  HsStatic {} -> "HsStatic"
+  HsPragE {} -> "HsPragE"
+  ExprWithTySig {} -> "ExprWithTySig"
+  XExpr xtc -> case xtc of
+    WrapExpr {} -> "XExpr/WrapExpr"
+    ExpandedThingTc {} -> "XExpr/ExpandedThingTc"
+    ConLikeTc {} -> "XExpr/ConLikeTc"
+    HsTick {} -> "XExpr/HsTick"
+    HsBinTick {} -> "XExpr/HsBinTick"
+  _ -> "Other"
 
 spanLocation :: SrcSpan -> Maybe Location
 spanLocation sp = case sp of
