@@ -28,7 +28,6 @@ import qualified Data.Set as S
 import qualified Data.Text as T
 import Dekking.Coverable
 import GHC hiding (moduleName)
-import GHC.Builtin.Types.Prim (alphaTy, alphaTyVar)
 import GHC.Data.Bag
 import GHC.Hs.Syn.Type (hsExprType)
 import GHC.Iface.Env (lookupOrig, newGlobalBinder)
@@ -37,7 +36,6 @@ import GHC.Plugins as GHC hiding ((<>))
 import GHC.Tc.Types (TcGblEnv (..), TcM)
 import GHC.Tc.Types.Evidence (HsWrapper (..))
 import GHC.Tc.Utils.Env (setGlobalTypeEnv, tcLookupId)
-import GHC.Types.Avail (AvailInfo (..))
 import GHC.Types.SourceText (SourceText (..))
 import GHC.Types.TypeEnv (extendTypeEnvList)
 
@@ -109,19 +107,7 @@ adaptTcGblEnv moduule annotations tcg
       (newBinds, accum) <- runStateT' mempty $ adaptLBinds env annotations (tcg_binds tcg)
       let extraBinds = listToBag (adaptAccumNewBinds accum)
           extraIds = adaptAccumNewIds accum
-          -- Mark the CAFs as exported so the demand analyser treats them as
-          -- roots and does not eliminate them via "Drop absent bindings".
-          -- The CAF type 'forall a. a -> a' looks parametrically like 'id',
-          -- and DmdAnal would otherwise conclude that the binding's value is
-          -- never demanded and replace its RHS with 'absentError', killing
-          -- the side-effecting 'adaptValue' call.
-          -- See 'keep_alive_roots' / 'is_root' in GHC.Core.Opt.DmdAnal.
-          extraExports = [Avail (idName i) | i <- extraIds]
-          tcg' =
-            tcg
-              { tcg_binds = newBinds `unionBags` extraBinds,
-                tcg_exports = extraExports ++ tcg_exports tcg
-              }
+          tcg' = tcg {tcg_binds = newBinds `unionBags` extraBinds}
           newTypeEnv =
             extendTypeEnvList (tcg_type_env tcg') (map AnId extraIds)
       tcg'' <- setGlobalTypeEnv tcg' newTypeEnv
@@ -181,9 +167,18 @@ lookupAdaptValue = do
   name <- lookupOrig (mi_module iface) (mkVarOcc "adaptValue")
   tcLookupId name
 
--- | Build the type @forall a. a -> a@ used for our per-location CAFs.
-cafType :: Type
-cafType = mkSpecForAllTys [alphaTyVar] (mkVisFunTyMany alphaTy alphaTy)
+-- | Build the type @τ -> τ@ used for a per-location CAF that wraps an
+-- expression of type @τ@.
+--
+-- We deliberately do NOT use the polymorphic type @forall a. a -> a@ here,
+-- even though @adaptValue@ has that return type. Reason: a top-level CAF of
+-- type @forall a. a -> a@ is parametrically @id@, and GHC's demand analyser
+-- exploits this — concluding that the CAF's value is never demanded and
+-- replacing its RHS with @absentError@. That kills the side-effecting
+-- @adaptValue@ call. By specialising the CAF to @τ -> τ@ for the specific
+-- type at the wrap site, we hide the parametricity from the analyser.
+cafTypeFor :: Type -> Type
+cafTypeFor ty = mkVisFunTyMany ty ty
 
 -- | OPAQUE pragma to attach to the CAF Ids.
 --
@@ -201,13 +196,14 @@ cafOpaquePragma =
     { inl_inline = Opaque (SourceText (fsLit "OPAQUE"))
     }
 
--- | Construct a fresh top-level 'Id' for the CAF at a given location.
-mkCafId :: GHC.Module -> Location -> TcM Id
-mkCafId moduule loc = do
+-- | Construct a fresh top-level 'Id' for the CAF at a given location, with
+-- type @τ -> τ@ where @τ@ is the type of the expression we are wrapping.
+mkCafId :: GHC.Module -> Location -> Type -> TcM Id
+mkCafId moduule loc ty = do
   let occ = mkVarOcc (cafOccString moduule loc)
       info = vanillaIdInfo `setInlinePragInfo` cafOpaquePragma
   name <- newGlobalBinder moduule occ noSrcSpan
-  pure $ mkVanillaGlobalWithInfo name cafType info
+  pure $ mkVanillaGlobalWithInfo name (cafTypeFor ty) info
 
 -- | Stable, source-location-derived occ name for a CAF. We include the module
 -- name to avoid collisions when one adapted module imports another.
@@ -227,15 +223,22 @@ cafOccString moduule Location {..} =
 
 -- | Construct the CAF binding for a given location:
 --
--- > _dekking_…_… = adaptValue "<location-string>"
-mkCafBind :: Id -> Id -> String -> LHsBindLR GhcTc GhcTc
-mkCafBind adaptValueId cafId locStr =
-  let rhs =
-        noLocA $
-          HsApp
-            NoExtField
-            (noLocA (HsVar NoExtField (noLocA adaptValueId)))
-            (noLocA (HsLit NoExtField (HsString NoSourceText (mkFastString locStr))))
+-- > _dekking_…_… :: τ -> τ
+-- > _dekking_…_… = adaptValue "<location-string>" \@τ
+--
+-- @adaptValue@ has type @String -> forall a. a -> a@, so we apply the
+-- location string first and then specialise the result to @τ -> τ@ via
+-- @HsWrap (WpTyApp τ)@. This pins the CAF to a specific type so the demand
+-- analyser cannot conclude (via parametricity) that the CAF's value is
+-- irrelevant.
+mkCafBind :: Id -> Id -> Type -> String -> LHsBindLR GhcTc GhcTc
+mkCafBind adaptValueId cafId ty locStr =
+  let adaptValueApplied =
+        HsApp
+          NoExtField
+          (noLocA (HsVar NoExtField (noLocA adaptValueId)))
+          (noLocA (HsLit NoExtField (HsString NoSourceText (mkFastString locStr))))
+      rhs = noLocA (mkHsWrap (WpTyApp ty) adaptValueApplied)
    in mkVarBind cafId rhs
 
 mkLocString :: GHC.Module -> Location -> String
@@ -246,14 +249,17 @@ mkLocString moduule loc =
       locationString loc
     ]
 
--- | Wrap a typechecked expression @e :: τ@ as @caf @τ e@ where @caf :: forall a. a -> a@.
+-- | Wrap a typechecked expression @e :: τ@ as @caf e@.
+--
+-- The CAF is already specialised to type @τ -> τ@ (see 'cafTypeFor'), so no
+-- type application is needed at the call site.
 applyCaf :: Id -> LHsExpr GhcTc -> LHsExpr GhcTc
 applyCaf cafId le =
-  let ty = hsExprType (unLoc le)
-      cafApplied =
-        noLocA $
-          mkHsWrap (WpTyApp ty) (HsVar NoExtField (noLocA cafId))
-   in noLocA (HsApp NoExtField cafApplied le)
+  noLocA $
+    HsApp
+      NoExtField
+      (noLocA (HsVar NoExtField (noLocA cafId)))
+      le
 
 adaptLBinds :: AdaptEnv -> [CoverAnnotation] -> LHsBinds GhcTc -> StateAdapt (LHsBinds GhcTc)
 adaptLBinds env annotations = mapBagM (adaptLBind env annotations)
@@ -409,9 +415,10 @@ adaptExpr env mLoc le@(L l e) =
                   },
               coverableLocation = loc
             }
-        cafId <- liftTc $ mkCafId (adaptEnvModule env) loc
+        let ty = hsExprType (unLoc le)
+        cafId <- liftTc $ mkCafId (adaptEnvModule env) loc ty
         let locStr = mkLocString (adaptEnvModule env) loc
-            bind = mkCafBind (adaptEnvAdaptValueId env) cafId locStr
+            bind = mkCafBind (adaptEnvAdaptValueId env) cafId ty locStr
         addCaf cafId bind
         pure (applyCaf cafId le)
 
