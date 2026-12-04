@@ -1,7 +1,7 @@
 {
   description = "dekking";
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs?ref=nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs?ref=nixos-26.11";
     pre-commit-hooks.url = "github:cachix/pre-commit-hooks.nix";
     validity.url = "github:NorfairKing/validity";
     validity.flake = false;
@@ -53,7 +53,7 @@
       checks.${system} = {
         release = haskellPackages.dekkingRelease;
         shell = self.devShells.${system}.default;
-        e2e-test = import ./e2e-test { inherit (pkgs) lib linkFarm; baseHaskellPackages = haskellPackages; };
+        e2e-test = import ./e2e-test { inherit (pkgs) lib haskell linkFarm; baseHaskellPackages = haskellPackages; };
         pre-commit = pre-commit-hooks.lib.${system}.run {
           src = ./.;
           hooks = {

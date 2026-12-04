@@ -22,7 +22,9 @@ in
   # registered as a dependency in the package database (package.conf).
   # Without this, downstream packages that link against the transformed
   # library will fail with undefined symbol errors for adaptValue.
-  prePatch = (old.prePatch or "") + ''
+  # This happens after patching because cabal-fmt reformats the whole .cabal
+  # file, which would stop the package's own patches to it from applying.
+  postPatch = (old.postPatch or "") + ''
     # Find the .cabal file
     cabalFile=$(find . -maxdepth 1 -name "*.cabal" | head -1)
     if [ -n "$cabalFile" ]; then

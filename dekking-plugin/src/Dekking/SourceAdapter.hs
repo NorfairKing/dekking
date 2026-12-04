@@ -13,7 +13,6 @@ import qualified Data.Set as S
 import qualified Data.Text as T
 import Dekking.Coverable
 import GHC hiding (moduleName)
-import GHC.Data.Bag
 import GHC.Plugins as GHC
 import GHC.Types.SourceText as GHC
 
@@ -155,7 +154,7 @@ adaptTopLevelBind annotations = \case
   b -> pure b
 
 adaptLBinds :: LHsBinds GhcPs -> AdaptM (LHsBinds GhcPs)
-adaptLBinds = mapBagM adaptLBind
+adaptLBinds = mapM adaptLBind
 
 adaptLBind :: LHsBind GhcPs -> AdaptM (LHsBind GhcPs)
 adaptLBind = traverse adaptBind
@@ -197,13 +196,13 @@ adaptHsLocalBinds = \case
 
 adaptValBinds :: HsValBinds GhcPs -> AdaptM (HsValBinds GhcPs)
 adaptValBinds = \case
-  ValBinds x binds sigs -> ValBinds x <$> mapBagM adaptLBind binds <*> pure sigs
+  ValBinds x binds sigs -> ValBinds x <$> mapM adaptLBind binds <*> pure sigs
   XValBindsLR (NValBinds binds sigs) ->
     XValBindsLR
       <$> ( NValBinds
               <$> mapM
                 ( \(f, s) ->
-                    (,) f <$> mapBagM adaptLBind s
+                    (,) f <$> mapM adaptLBind s
                 )
                 binds
               <*> pure sigs
@@ -265,7 +264,7 @@ adaptExpr sp e = do
   case e of
     HsVar _ (L _ rdr) -> applyAdapter $ Just $ occNameString $ rdrNameOcc rdr
     HsUnboundVar x on -> pure $ HsUnboundVar x on
-    HsOverLabel x s fs -> pure $ HsOverLabel x s fs
+    HsOverLabel x fs -> pure $ HsOverLabel x fs
     HsIPVar x iv -> pure $ HsIPVar x iv
     HsOverLit {} -> applyAdapter Nothing
     HsLit {} -> applyAdapter Nothing
@@ -304,7 +303,7 @@ adaptTupArg = \case
 
 adaptRecordBinds :: HsRecordBinds GhcPs -> AdaptM (HsRecordBinds GhcPs)
 adaptRecordBinds = \case
-  HsRecFields fields md -> HsRecFields <$> mapM (traverse adaptHsRecField') fields <*> pure md
+  HsRecFields x fields md -> HsRecFields x <$> mapM (traverse adaptHsRecField') fields <*> pure md
 
 adaptLHsRecUpdFields ::
   LHsRecUpdFields GhcPs -> AdaptM (LHsRecUpdFields GhcPs)
@@ -386,9 +385,9 @@ mkCafDecls moduule loc strToLog =
           (noLocA (HsLit NoExtField (HsString NoSourceText (mkFastString strToLog))))
       match =
         Match
-          []
-          (FunRhs lname Prefix NoSrcStrict)
-          []
+          NoExtField
+          (FunRhs lname Prefix NoSrcStrict noAnn)
+          (noLocA [])
           ( GRHSs
               emptyComments
               [noLocA (GRHS noAnn [] (noLocA rhs))]
@@ -400,7 +399,7 @@ mkCafDecls moduule loc strToLog =
       -- defeat the purpose of evaluating the IO exactly once.
       inlineSig =
         InlineSig
-          []
+          noAnn
           lname
           ( InlinePragma
               { inl_src = NoSourceText,

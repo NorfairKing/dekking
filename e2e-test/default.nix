@@ -1,4 +1,5 @@
 { lib
+, haskell
 , linkFarm
 , baseHaskellPackages
 }:
@@ -6,11 +7,23 @@
 with lib;
 
 let
-  haskellPackages = baseHaskellPackages.extend (self: _: {
+  haskellPackages = baseHaskellPackages.extend (self: super: {
     example = self.callPackage ./example { };
     foobar = self.callPackage ./foobar { };
     foobar-gen = self.callPackage ./foobar-gen { };
     syntax = self.callPackage ./syntax { };
+    # yesod-bin-1.6.2.4 bounds tar below 0.7 but nixpkgs ships tar 0.7.
+    # It builds fine against it, so remove this once yesod-bin relaxes its bound.
+    yesod-bin = haskell.lib.doJailbreak super.yesod-bin;
+    # crypton >= 1.1 moved from memory to ram, so yesod-auth-1.6.12.1 no longer
+    # compiles: its Digest values lack memory's ByteArrayAccess instance.
+    # This mirrors the nixpkgs fix for yesod-static, which waits on
+    # https://github.com/yesodweb/yesod/pull/1916
+    yesod-auth = haskell.lib.overrideCabal (super.yesod-auth.override { memory = self.ram; }) (old: {
+      postPatch = (old.postPatch or "") + ''
+        substituteInPlace yesod-auth.cabal --replace-fail ", memory" ", ram"
+      '';
+    });
   });
   dekking = haskellPackages.dekking;
   examplePkgWithCoverables = dekking.addCoverablesAndCoverage haskellPackages.example;
