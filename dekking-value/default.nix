@@ -5,5 +5,6 @@ mkDerivation {
   src = ./.;
   libraryHaskellDepends = [ base ];
   homepage = "https://github.com/NorfairKing/dekking#readme";
+  description = "Runtime coverage recording for code instrumented by dekking-plugin";
   license = "unknown";
 }

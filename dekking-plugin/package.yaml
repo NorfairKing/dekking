@@ -1,5 +1,6 @@
 name: dekking-plugin
 version: 0.1.0.0
+synopsis: GHC plugin that instruments source code for dekking coverage reports
 github: "NorfairKing/dekking"
 author: "Tom Sydney Kerckhove"
 

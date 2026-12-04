@@ -1,5 +1,6 @@
 name: dekking-report
 version: 0.1.0.0
+synopsis: Build coverage reports from dekking coverables and coverage data
 github: "NorfairKing/dekking"
 author: "Tom Sydney Kerckhove"
 

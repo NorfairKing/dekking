@@ -15,6 +15,7 @@ mkDerivation {
   ];
   executableHaskellDepends = [ base ];
   homepage = "https://github.com/NorfairKing/dekking#readme";
+  description = "Build coverage reports from dekking coverables and coverage data";
   license = "unknown";
   mainProgram = "dekking-report";
 }

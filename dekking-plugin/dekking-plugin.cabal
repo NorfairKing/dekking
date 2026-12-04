@@ -6,6 +6,7 @@ cabal-version: 1.12
 
 name:           dekking-plugin
 version:        0.1.0.0
+synopsis:       GHC plugin that instruments source code for dekking coverage reports
 homepage:       https://github.com/NorfairKing/dekking#readme
 bug-reports:    https://github.com/NorfairKing/dekking/issues
 author:         Tom Sydney Kerckhove
